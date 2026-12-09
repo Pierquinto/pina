@@ -27,6 +27,9 @@ final class Monitor: ObservableObject {
         let icona: NSImage?
         let byte: Int64
         let app: NSRunningApplication
+        /// Aperta ma senza nessuna finestra, nemmeno minimizzata o su un'altra scrivania:
+        /// il caso tipico di un'app lasciata aperta dopo averne chiuso le finestre.
+        let senzaFinestre: Bool
     }
 
     /// Quello che mostra la barra dei menu. Sta in un oggetto a parte e cambia di rado,
@@ -42,6 +45,10 @@ final class Monitor: ObservableObject {
     @Published private(set) var attive: [AppAttiva] = []
     @Published var messaggio: String?
     @Published var lavoro = false
+    /// Scelta delle app da chiudere per liberare RAM: nel pannello e nella finestra.
+    @Published var confermaLibera = false
+    @Published var confermaFinestra = false
+    @Published var daChiudere: Set<pid_t> = []
 
     /// La finestra principale e il pannello della barra dei menu: finché nessuno dei due
     /// è a schermo, i numeri di dettaglio non si aggiornano e non ridisegnano niente.
@@ -96,12 +103,14 @@ final class Monitor: ObservableObject {
         pesi = nuovi
         let perPercorso = Dictionary(nuovi.compactMap { p in p.percorso.map { ($0, p.byte) } }, uniquingKeysWith: +)
         let mie = Bundle.main.bundleIdentifier
+        let conFinestre = Self.pidConFinestre()
         attive = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != mie && $0.bundleIdentifier != "com.apple.finder" }
             .compactMap { r in
                 guard let nome = r.localizedName else { return nil }
                 let byte = r.bundleURL.flatMap { perPercorso[$0.path] } ?? 0
-                return AppAttiva(id: r.processIdentifier, nome: nome, icona: r.icon, byte: byte, app: r)
+                return AppAttiva(id: r.processIdentifier, nome: nome, icona: r.icon, byte: byte, app: r,
+                                 senzaFinestre: !r.isActive && !conFinestre.contains(r.processIdentifier))
             }
             .sorted { $0.byte > $1.byte }
     }
@@ -113,18 +122,84 @@ final class Monitor: ObservableObject {
         Task { try? await Task.sleep(for: .seconds(2)); aggiorna() }
     }
 
-    /// purge richiede la password di amministratore, chiesta da macOS stesso.
-    func liberaInattiva() async {
+    /// I processi che hanno almeno una finestra vera, anche minimizzata o su un'altra scrivania.
+    /// Proprietario e dimensioni delle finestre si leggono senza permessi di registrazione dello schermo.
+    static func pidConFinestre() -> Set<pid_t> {
+        let lista = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var pid = Set<pid_t>()
+        for w in lista where (w[kCGWindowLayer as String] as? Int) == 0 {
+            guard let p = w[kCGWindowOwnerPID as String] as? Int,
+                  let d = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: d), r.width >= 100, r.height >= 100 else { continue }
+            pid.insert(pid_t(p))
+        }
+        return pid
+    }
+
+    /// Le app che vale la pena chiudere per liberare RAM: sopra i 100 MB, dalla più pesante.
+    var candidate: [AppAttiva] { attive.filter { $0.byte >= 100 << 20 } }
+    var senzaFinestre: [AppAttiva] { candidate.filter(\.senzaFinestre) }
+    var totaleScelte: Int64 { candidate.filter { daChiudere.contains($0.id) }.reduce(0) { $0 + $1.byte } }
+
+    /// Propone la scelta: di partenza sono spuntate solo le app senza finestre.
+    func preparaLibera() {
+        daChiudere = Set(senzaFinestre.map(\.id))
+        messaggio = nil
+        confermaLibera = true
+    }
+
+    /// Libera RAM chiudendo le app scelte, nel modo normale: chi ha documenti non salvati lo chiede.
+    /// macOS non lascia liberare la memoria di un'app senza chiuderla, e senza password non serve altro.
+    func liberaRAM(_ scelte: [AppAttiva]) async {
+        confermaLibera = false
+        guard !scelte.isEmpty, !lavoro else { return }
         lavoro = true
-        let prima = Sistema.ramUsata()
-        let codice = await Task.detached {
-            Sistema.esegui("/usr/bin/osascript", ["-e", "do shell script \"/usr/sbin/purge\" with administrator privileges"]).codice
-        }.value
+        let pressione = Sistema.pressioneRAM()
+        for a in scelte { a.app.terminate() }
+        // Si aspetta che si chiudano davvero, fino a 10 secondi.
+        for _ in 0..<20 where scelte.contains(where: { !$0.app.isTerminated }) {
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        let rimaste = scelte.filter { !$0.app.isTerminated }
+        let chiuse = scelte.filter(\.app.isTerminated)
+        // Il totale in uso prima e dopo non dice niente: con la pressione alta macOS riassegna subito
+        // la memoria liberata alle altre app. Il dato vero è quanta ne occupavano le app chiuse.
+        var testo = chiuse.isEmpty ? "Nessuna app chiusa." :
+            "Chiuse \(chiuse.count) app: restituiti \(Sistema.formatoRAM(chiuse.reduce(0) { $0 + $1.byte })) di memoria."
+        if !chiuse.isEmpty, pressione >= 2 {
+            testo += " Con la pressione alta macOS li passa subito alle altre app, quindi il totale in uso scende poco."
+        }
+        if !rimaste.isEmpty {
+            testo += " Ancora aperte, forse chiedono di salvare: " + rimaste.map(\.nome).joined(separator: ", ") + "."
+        }
+        messaggio = testo
         lavoro = false
-        messaggio = codice == 0
-            ? "Memoria inattiva liberata. In uso: \(Sistema.formatoRAM(prima)) → \(Sistema.formatoRAM(Sistema.ramUsata()))."
-            : "Operazione annullata."
+        daChiudere = []
         aggiorna()
+    }
+}
+
+/// La scelta delle app da chiudere, con quanto libera ciascuna.
+struct SceltaApp: View {
+    @ObservedObject var m: Monitor
+    var compatta = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(m.candidate) { a in
+                Toggle(isOn: Binding(get: { m.daChiudere.contains(a.id) },
+                                     set: { if $0 { m.daChiudere.insert(a.id) } else { m.daChiudere.remove(a.id) } })) {
+                    HStack(spacing: 6) {
+                        if let i = a.icona { Image(nsImage: i).resizable().frame(width: compatta ? 16 : 20, height: compatta ? 16 : 20) }
+                        Text(a.nome).lineLimit(1)
+                        if a.senzaFinestre { Text("senza finestre").font(.caption2).foregroundStyle(.secondary) }
+                        Spacer()
+                        Text(Sistema.formatoRAM(a.byte)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    .font(compatta ? .caption : .body)
+                }
+            }
+        }
     }
 }
 
@@ -159,6 +234,7 @@ struct PannelloMenu: View {
     @ObservedObject var p: StatoPulizia
     @ObservedObject var radice: StatoRadice
     @ObservedObject var aggiornamenti: Aggiornamenti
+    @ObservedObject var aiutante: Aiutante
     @Environment(\.openWindow) private var apriFinestra
 
     var body: some View {
@@ -192,6 +268,9 @@ struct PannelloMenu: View {
     /// A ogni apertura: dati freschi e nessuna conferma rimasta a metà.
     func rinfresca() {
         p.confermaRapida = false
+        m.confermaLibera = false
+        aiutante.proposta = false
+        aiutante.aggiorna()
         m.aggiorna()
         Task { await p.analizzaSeServe() }
     }
@@ -208,22 +287,44 @@ struct PannelloMenu: View {
             Barra(valore: Double(m.lettura.ram) / Double(max(Sistema.ramTotale, 1)), colore: m.colorePressione)
             Text("\(Sistema.formatoRAM(m.lettura.ram)) di \(Sistema.formatoRAM(Sistema.ramTotale)) in uso · swap \(Sistema.formatoRAM(m.lettura.swap))")
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-            ForEach(m.attive.filter { $0.byte > 0 }.prefix(3)) { a in
-                HStack(spacing: 8) {
-                    if let i = a.icona { Image(nsImage: i).resizable().frame(width: 18, height: 18) }
-                    Text(a.nome).lineLimit(1)
+            if m.confermaLibera {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Quali app chiudere?").font(.callout.bold())
+                    ScrollView { SceltaApp(m: m, compatta: true) }.frame(maxHeight: 150)
+                    Text("Si chiudono normalmente: se hanno documenti non salvati te lo chiedono.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("Annulla") { m.confermaLibera = false }.keyboardShortcut(.cancelAction)
+                        Button(m.daChiudere.isEmpty ? "Chiudi" : "Chiudi e libera \(Sistema.formatoRAM(m.totaleScelte))") {
+                            Task { await m.liberaRAM(m.candidate.filter { m.daChiudere.contains($0.id) }) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(m.daChiudere.isEmpty)
+                    }
+                }
+            } else {
+                ForEach(m.attive.filter { $0.byte > 0 }.prefix(3)) { a in
+                    HStack(spacing: 8) {
+                        if let i = a.icona { Image(nsImage: i).resizable().frame(width: 18, height: 18) }
+                        Text(a.nome).lineLimit(1)
+                        Spacer()
+                        Text(Sistema.formatoRAM(a.byte)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        Button("Chiudi") { m.chiudi(a) }.controlSize(.small)
+                    }
+                }
+                ControlliAiutante(a: aiutante, compatta: true)
+                HStack {
+                    Button { m.preparaLibera() } label: {
+                        Label(m.lavoro ? "Chiudo…" : "Chiudi app…", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(.link).controlSize(.small)
+                    .disabled(m.lavoro || m.candidate.isEmpty)
                     Spacer()
-                    Text(Sistema.formatoRAM(a.byte)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                    Button("Chiudi") { m.chiudi(a) }.controlSize(.small)
+                    if !m.senzaFinestre.isEmpty {
+                        Text("\(m.senzaFinestre.count) aperte senza finestre").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-            }
-            HStack {
-                Button { Task { await m.liberaInattiva() } } label: {
-                    Label(m.lavoro ? "Libero…" : "Libera memoria inattiva", systemImage: "wind")
-                }
-                .disabled(m.lavoro)
-                Spacer()
-                Text("chiede la password").font(.caption).foregroundStyle(.secondary)
             }
             if let t = m.messaggio { Text(t).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }
@@ -250,19 +351,19 @@ struct PannelloMenu: View {
                     if p.analisi && p.categorie.isEmpty {
                         ProgressView().controlSize(.small)
                         Text("Misuro le cache…").font(.caption).foregroundStyle(.secondary)
-                    } else if p.pulibili.isEmpty {
-                        Text(p.esito ?? "Niente da pulire.").font(.caption).foregroundStyle(.secondary)
+                    } else if p.pulibiliRapide.isEmpty {
+                        Text(p.ambito != nil ? "Disco esterno selezionato: apri Dettagli." : (p.esito ?? "Niente da pulire.")).font(.caption).foregroundStyle(.secondary)
                     } else {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(Sistema.formato(p.recuperabile)) recuperabili").monospacedDigit()
-                            Text(p.esito ?? "\(p.pulibili.count) tra cache e build").font(.caption).foregroundStyle(.secondary)
+                            Text("\(Sistema.formato(p.recuperabileRapido)) recuperabili").monospacedDigit()
+                            Text(p.esito ?? "\(p.pulibiliRapide.count) tra cache e build").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
                     Button("Dettagli") { apri(.pulizia) }.buttonStyle(.link).controlSize(.small)
                     Button("Pulisci…") { p.confermaRapida = true }
                         .buttonStyle(.borderedProminent)
-                        .disabled(p.pulibili.isEmpty || p.analisi)
+                        .disabled(p.pulibiliRapide.isEmpty || p.analisi)
                 }
             }
         }
@@ -271,10 +372,10 @@ struct PannelloMenu: View {
     /// Niente si elimina senza aver mostrato i percorsi esatti, anche da qui.
     @ViewBuilder var conferma: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Eliminare \(p.pulibili.count) elementi (\(Sistema.formato(p.recuperabile)))?").font(.callout.bold())
+            Text("Eliminare \(p.pulibiliRapide.count) elementi (\(Sistema.formato(p.recuperabileRapido)))?").font(.callout.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(p.pulibili) { v in
+                    ForEach(p.pulibiliRapide) { v in
                         HStack {
                             Text(v.dettaglio == v.titolo ? v.titolo : "\(v.titolo) · \(v.dettaglio)").lineLimit(1).truncationMode(.middle)
                             Spacer()

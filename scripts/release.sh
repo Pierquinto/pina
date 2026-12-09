@@ -19,11 +19,9 @@ ZIP="$DIST/Pina-$VERSIONE.zip"
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
-DEST="$DIST" ./build.sh
-
-# Hardened runtime e timestamp sono obbligatori per la notarizzazione.
-codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
-codesign --verify --strict --verbose=2 "$APP"
+# build.sh firma aiutante e app con hardened runtime e timestamp, obbligatori per la notarizzazione.
+DEST="$DIST" SIGN_IDENTITY="$SIGN_IDENTITY" ./build.sh
+codesign --verify --strict --deep --verbose=2 "$APP"
 
 ditto -c -k --keepParent "$APP" "$ZIP"
 xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait

@@ -12,18 +12,45 @@ enum Sistema {
         p.arguments = argomenti
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = Pipe()
+        p.standardError = pipe
         do { try p.run() } catch { return (-1, "") }
         let dati = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return (p.terminationStatus, String(decoding: dati, as: UTF8.self))
     }
 
+    /// Come `esegui`, ma tiene separati uscita ed errori e interrompe il comando dopo `secondi`.
+    /// Un volume di rete irraggiungibile può bloccare lsof a tempo indeterminato.
+    static func esegui(_ comando: String, _ argomenti: [String], secondi: TimeInterval) -> (codice: Int32, uscita: String, errori: String, scaduto: Bool) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: comando)
+        p.arguments = argomenti
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        let finito = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in finito.signal() }
+        do { try p.run() } catch { return (-1, "", "", false) }
+        var datiOut = Data(), datiErr = Data()
+        let letture = DispatchGroup()
+        DispatchQueue.global().async(group: letture) { datiOut = out.fileHandleForReading.readDataToEndOfFile() }
+        DispatchQueue.global().async(group: letture) { datiErr = err.fileHandleForReading.readDataToEndOfFile() }
+        if finito.wait(timeout: .now() + secondi) == .timedOut {
+            p.terminate()
+            if finito.wait(timeout: .now() + 2) == .timedOut { kill(p.processIdentifier, SIGKILL) }
+            // Un processo figlio bloccato può tenere aperte le pipe: non si aspettano le letture.
+            return (-1, "", "", true)
+        }
+        letture.wait()
+        return (p.terminationStatus, String(decoding: datiOut, as: UTF8.self), String(decoding: datiErr, as: UTF8.self), false)
+    }
+
     struct Disco: Equatable { var libero: Int64; var totale: Int64 }
 
-    static func disco() -> Disco {
+    static func disco(_ percorso: String = "/System/Volumes/Data") -> Disco {
         var s = statfs()
-        guard statfs("/System/Volumes/Data", &s) == 0 else { return Disco(libero: 0, totale: 0) }
+        guard statfs(percorso, &s) == 0 else { return Disco(libero: 0, totale: 0) }
         return Disco(libero: Int64(s.f_bavail) * Int64(s.f_bsize), totale: Int64(s.f_blocks) * Int64(s.f_bsize))
     }
 
@@ -109,8 +136,8 @@ enum Sistema {
     /// I file con più nomi (hard link) vanno contati una volta sola, anche tra thread diversi.
     private final class Inode: @unchecked Sendable {
         private let lucchetto = NSLock()
-        private var visti = Set<UInt64>()
-        func nuovo(_ i: UInt64) -> Bool { lucchetto.lock(); defer { lucchetto.unlock() }; return visti.insert(i).inserted }
+        private var visti = Set<String>()
+        func nuovo(_ i: UInt64, volume: dev_t) -> Bool { lucchetto.lock(); defer { lucchetto.unlock() }; return visti.insert("\(volume):\(i)").inserted }
     }
 
     private static func stato(_ percorso: String) -> stat? {
@@ -137,7 +164,7 @@ enum Sistema {
             // Le cartelle si contano all'uscita (FTS_DP), come fa du.
             if info == FTS_D || info == FTS_NS || info == FTS_ERR || info == FTS_DC { continue }
             guard let st = e.pointee.fts_statp?.pointee, st.st_dev == volume else { continue }
-            if info == FTS_F, st.st_nlink > 1, !inode.nuovo(UInt64(st.st_ino)) { continue }
+            if info == FTS_F, st.st_nlink > 1, !inode.nuovo(UInt64(st.st_ino), volume: st.st_dev) { continue }
             somma += Int64(st.st_blocks)
         }
         return somma * 512
@@ -160,7 +187,7 @@ enum Sistema {
                 guard let sf = stato(figlio), sf.st_dev == st.st_dev else { continue }
                 if tipo(sf) == S_IFDIR {
                     lavori.append((i, figlio, st.st_dev))
-                } else if tipo(sf) != S_IFREG || sf.st_nlink == 1 || inode.nuovo(UInt64(sf.st_ino)) {
+                } else if tipo(sf) != S_IFREG || sf.st_nlink == 1 || inode.nuovo(UInt64(sf.st_ino), volume: sf.st_dev) {
                     totali[i] += Int64(sf.st_blocks) * 512
                 }
             }
@@ -192,7 +219,7 @@ enum Sistema {
 
     /// Cerca dentro `radici` le cartelle che si chiamano come uno dei `nomi`, senza entrare
     /// in quelle da `saltare` né in quelle trovate. Non segue symlink e non attraversa volumi.
-    static func cercaCartelle(in radici: [String], nomi: Set<String>, saltare: Set<String>) -> [String] {
+    static func cercaCartelle(in radici: [String], nomi: Set<String>, saltare: Set<String>, prefissi: [String] = []) -> [String] {
         var trovate: [String] = []
         var lavori: [String] = []
         let fm = FileManager.default
@@ -202,7 +229,7 @@ enum Sistema {
             for nome in (try? fm.contentsOfDirectory(atPath: radice)) ?? [] where !saltare.contains(nome) {
                 let p = radice + "/" + nome
                 guard let st = stato(p), tipo(st) == S_IFDIR, st.st_dev == sr.st_dev else { continue }
-                if nomi.contains(nome) { trovate.append(p) } else { lavori.append(p) }
+                if nomi.contains(nome) || prefissi.contains(where: { nome.hasPrefix($0) }) { trovate.append(p) } else { lavori.append(p) }
             }
         }
         let lucchetto = NSLock()
@@ -220,7 +247,7 @@ enum Sistema {
                 let nome = String(cString: e.pointee.fts_path + Int(e.pointee.fts_pathlen) - Int(e.pointee.fts_namelen))
                 if saltare.contains(nome) {
                     fts_set(fts, e, FTS_SKIP)
-                } else if nomi.contains(nome) {
+                } else if nomi.contains(nome) || prefissi.contains(where: { nome.hasPrefix($0) }) {
                     locali.append(String(cString: e.pointee.fts_path))
                     fts_set(fts, e, FTS_SKIP)
                 }

@@ -7,6 +7,12 @@ struct Voce: Identifiable, Hashable {
     let titolo: String
     let dettaglio: String
     let tipo: Tipo
+    var dipendenze: Bool {
+        guard case .cartella(let p) = tipo else { return false }
+        return ["node_modules", "vendor"].contains((p as NSString).lastPathComponent)
+    }
+    var ambito: AmbitoPulizia? = nil
+    var generata = false
     var byte: Int64 = 0
     var bloccata: String? = nil   // motivo per cui ora non si può pulire
 }
@@ -53,6 +59,9 @@ enum Catalogo {
                                              "Library/Application Support/Codex/GPUCache", "Library/Caches/com.openai.codex", "Library/Caches/Codex"]),
             ("Spotify", ["Spotify"], ["Library/Caches/com.spotify.client"]),
             ("Chrome", ["Google Chrome"], ["Library/Caches/Google"]),
+            ("CapCut", ["CapCut"], ["Movies/CapCut/User Data/Cache"]),
+            ("Akiflow", ["Akiflow"], ["Library/Caches/akiflow-updater"]),
+            ("Astrology", ["Astrology"], ["Library/Caches/astrology-updater"]),
         ]
         return app.flatMap { a in
             let aperta = Sistema.appAperta(a.processi)
@@ -63,37 +72,45 @@ enum Catalogo {
         }
     }
 
-    static func buildProgetti() -> [Voce] {
-        let nomi: Set = [".next", ".turbo", ".parcel-cache", ".nuxt", ".svelte-kit", ".astro"]
-        let radici = radiciProgetti.filter { Sistema.esiste($0) && Sistema.percorsoReale($0) }
-        return Sistema.cercaCartelle(in: radici, nomi: nomi, saltare: [".git", "node_modules", ".venv", "venv"])
-            // Un nome di cartella con un "a capo" o un ".." non deve diventare una voce.
-            .filter { p in Sistema.percorsoSemplice(p) && radici.contains { p.hasPrefix($0 + "/") } }
+    static func buildProgetti(ambito: AmbitoPulizia? = nil) -> [Voce] {
+        let nomi: Set<String> = [".next", ".turbo", ".parcel-cache", ".nuxt", ".svelte-kit", ".astro", "node_modules", "vendor"]
+        let radici = ambito.map { [$0.radice] } ?? radiciProgetti.filter { Sistema.esiste($0) && Sistema.percorsoReale($0) }
+        return Sistema.cercaCartelle(in: radici, nomi: nomi, saltare: [".git", ".venv", "venv", ".Trashes", ".Spotlight-V100", ".fseventsd"], prefissi: [".next-"])
+            .filter { p in
+                let valido = ambito?.contiene(p) ?? Sistema.percorsoReale(p)
+                return valido && SicurezzaPulizia.motivoProgetto(p) == nil
+            }
             .map { p in
-                let progetto = (p as NSString).deletingLastPathComponent.replacingOccurrences(of: h, with: "~")
-                return Voce(id: p, titolo: progetto, dettaglio: (p as NSString).lastPathComponent, tipo: .cartella(p))
+                Voce(id: p, titolo: (p as NSString).deletingLastPathComponent.replacingOccurrences(of: h + "/", with: "~/"),
+                     dettaglio: p, tipo: .cartella(p), ambito: ambito, generata: true)
             }
     }
 
-    static func tutte() -> [Categoria] {
-        [
+    static func tutte(ambito: AmbitoPulizia? = nil) -> [Categoria] {
+        if let ambito {
+            guard ambito.valido else { return [] }
+            return [Categoria(id: "esterno", titolo: "File rigenerabili sul disco esterno", simbolo: "externaldrive",
+                              nota: "Build e dipendenze verificate. Le dipendenze richiedono una nuova installazione prima di usare il progetto.",
+                              voci: buildProgetti(ambito: ambito))]
+        }
+        return [
             Categoria(id: "dev", titolo: "Cache di sviluppo", simbolo: "hammer",
                       nota: "Si riscaricano da sole al prossimo install.", voci: cacheSviluppo()),
             Categoria(id: "app", titolo: "Cache delle app", simbolo: "app.badge",
                       nota: "Solo ad app chiusa. Chat, sessioni e database non vengono toccati.", voci: cacheApp()),
-            Categoria(id: "build", titolo: "Build dei progetti", simbolo: "shippingbox",
-                      nota: "Cartelle generate da Next, Astro, Nuxt e simili: si ricreano alla prossima build.", voci: buildProgetti()),
+            Categoria(id: "build", titolo: "Build e dipendenze dei progetti", simbolo: "shippingbox",
+                      nota: "Build rigenerabili e dipendenze reinstallabili da manifest e lockfile. La prossima installazione può richiedere Internet.", voci: buildProgetti()),
         ]
     }
 
     /// Il catalogo con le dimensioni, senza le voci vuote o non più valide.
     /// Tutte le cartelle si misurano insieme, così il lavoro si divide tra i core.
-    static func misurate() -> [Categoria] {
-        let categorie = tutte()
+    static func misurate(ambito: AmbitoPulizia? = nil) -> [Categoria] {
+        let categorie = tutte(ambito: ambito)
         var percorsi: [String: String] = [:]   // id della voce → cartella da misurare
         for v in categorie.flatMap(\.voci) {
             switch v.tipo {
-            case .cartella(let p): if Sistema.esiste(p), Sistema.percorsoReale(p) { percorsi[v.id] = p }
+            case .cartella(let p): if Sistema.esiste(p), (v.ambito?.contiene(p) ?? Sistema.percorsoReale(p)) { percorsi[v.id] = p }
             case .comando: percorsi[v.id] = h + "/Library/Caches/Homebrew"
             }
         }
@@ -118,16 +135,28 @@ enum Catalogo {
     static func pulisci(_ v: Voce, avanzamento: (Double) -> Void) -> (falliti: Int, motivo: String?) {
         switch v.tipo {
         case .cartella(let p):
-            guard Sistema.esiste(p), Sistema.percorsoSemplice(p), Sistema.percorsoReale(p) else { return (0, "saltata: percorso cambiato o collegamento") }
+            guard Sistema.esiste(p), (v.ambito?.contiene(p) ?? (Sistema.percorsoSemplice(p) && Sistema.percorsoReale(p))) else {
+                return (0, "percorso o disco cambiato: ripeti l’analisi")
+            }
+            if let b = cacheApp().first(where: { $0.id == v.id })?.bloccata { return (0, b) }
+            if v.generata, let b = SicurezzaPulizia.motivoProgetto(p) { return (0, b) }
+            if let b = SicurezzaPulizia.motivoAlbero(p) { return (0, b) }
+            if let b = SicurezzaPulizia.motivoFileAperti(p) { return (0, b) }
             let fm = FileManager.default
-            let figli = (try? fm.contentsOfDirectory(atPath: p)) ?? []
+            guard let figli = try? fm.contentsOfDirectory(atPath: p) else { return (0, "cartella non leggibile") }
             var falliti = 0
             for (i, nome) in figli.enumerated() {
+                guard v.ambito?.contiene(p) ?? (Sistema.percorsoSemplice(p) && Sistema.percorsoReale(p)) else {
+                    return (falliti, "percorso o disco cambiato durante la pulizia")
+                }
                 let figlio = (p as NSString).appendingPathComponent(nome)
                 if (try? fm.removeItem(atPath: figlio)) == nil, fm.fileExists(atPath: figlio) { falliti += 1 }
                 avanzamento(Double(i + 1) / Double(max(figli.count, 1)))
             }
-            if falliti == 0 { try? fm.removeItem(atPath: p) }
+            if falliti == 0 {
+                do { try fm.removeItem(atPath: p) }
+                catch { if fm.fileExists(atPath: p) { falliti += 1 } }
+            }
             return (falliti, nil)
         case .comando(let c, let a):
             avanzamento(0.5)

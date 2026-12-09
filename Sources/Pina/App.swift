@@ -13,12 +13,13 @@ struct PinaApp: App {
     @StateObject private var disinstalla = StatoDisinstalla()
     @StateObject private var spazio = StatoSpazio()
     @StateObject private var aggiornamenti = Aggiornamenti()
+    @StateObject private var aiutante = Aiutante()
 
     init() { NSApplication.shared.setActivationPolicy(.regular) }
 
     var body: some Scene {
         WindowGroup("Pina", id: Self.finestra) {
-            Radice(s: radice, monitor: monitor, pulizia: pulizia, disinstalla: disinstalla, spazio: spazio, aggiornamenti: aggiornamenti)
+            Radice(s: radice, monitor: monitor, pulizia: pulizia, disinstalla: disinstalla, spazio: spazio, aggiornamenti: aggiornamenti, aiutante: aiutante)
                 .frame(minWidth: 860, minHeight: 560).tint(Color.pina)
         }
         .windowStyle(.hiddenTitleBar)
@@ -26,7 +27,7 @@ struct PinaApp: App {
         .commands { CommandGroup(replacing: .newItem) {} }
 
         MenuBarExtra {
-            PannelloMenu(m: monitor, p: pulizia, radice: radice, aggiornamenti: aggiornamenti)
+            PannelloMenu(m: monitor, p: pulizia, radice: radice, aggiornamenti: aggiornamenti, aiutante: aiutante)
         } label: {
             EtichettaMenu(spia: monitor.spia)
         }
@@ -60,6 +61,7 @@ struct Radice: View {
     let disinstalla: StatoDisinstalla
     let spazio: StatoSpazio
     let aggiornamenti: Aggiornamenti
+    let aiutante: Aiutante
 
     var body: some View {
         NavigationSplitView {
@@ -88,7 +90,7 @@ struct Radice: View {
             switch s.sezione ?? .panoramica {
             case .panoramica: Panoramica(m: monitor)
             case .pulizia: PuliziaView(s: pulizia)
-            case .memoria: MemoriaView(m: monitor)
+            case .memoria: MemoriaView(m: monitor, a: aiutante)
             case .app: DisinstallaView(s: disinstalla)
             case .spazio: SpazioView(radice: Sistema.home, s: spazio)
             }

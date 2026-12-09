@@ -12,6 +12,37 @@ final class StatoPulizia: ObservableObject {
     @Published var conferma = false
     @Published var esito: String?
 
+    @Published var ambito: AmbitoPulizia?
+    @Published var erroreDisco: String?
+    @Published var spazioDisco: Sistema.Disco?
+
+    func scegliDisco() {
+        let pannello = NSOpenPanel()
+        pannello.canChooseDirectories = true
+        pannello.canChooseFiles = false
+        pannello.allowsMultipleSelection = false
+        pannello.directoryURL = URL(fileURLWithPath: "/Volumes")
+        pannello.message = "Scegli un disco esterno o una sua cartella da analizzare."
+        guard pannello.runModal() == .OK, let url = pannello.url else { return }
+        let risorse = try? url.resourceValues(forKeys: [.volumeIsInternalKey, .volumeIsLocalKey, .volumeIsReadOnlyKey])
+        guard risorse?.volumeIsInternal == false, risorse?.volumeIsLocal == true,
+              risorse?.volumeIsReadOnly == false, let nuovo = AmbitoPulizia(url.path) else {
+            erroreDisco = "Scegli una cartella reale su un disco esterno locale scrivibile."
+            return
+        }
+        cambiaAmbito(nuovo)
+    }
+
+    func cambiaAmbito(_ nuovo: AmbitoPulizia?) {
+        guard !lavoro, !analisi else { return }
+        ambito = nuovo
+        categorie = []
+        scelte = []
+        esito = nil
+        ultimaAnalisi = nil
+        Task { await analizza() }
+    }
+
     private var osservatori: [NSObjectProtocol] = []
 
     /// Quando un'app si apre o si chiude, le sue cache si bloccano o si sbloccano da sole.
@@ -41,6 +72,8 @@ final class StatoPulizia: ObservableObject {
 
     /// Tutto ciò che si può pulire adesso: le cache delle app aperte restano fuori.
     var pulibili: [Voce] { categorie.flatMap(\.voci).filter { $0.bloccata == nil } }
+    var pulibiliRapide: [Voce] { pulibili.filter { $0.ambito == nil && !$0.dipendenze } }
+    var recuperabileRapido: Int64 { pulibiliRapide.reduce(0) { $0 + $1.byte } }
     var recuperabile: Int64 { pulibili.reduce(0) { $0 + $1.byte } }
     var selezionate: [Voce] { pulibili.filter { scelte.contains($0.id) } }
     var totale: Int64 { selezionate.reduce(0) { $0 + $1.byte } }
@@ -63,7 +96,10 @@ final class StatoPulizia: ObservableObject {
         analisi = true
         repeat {
             daRifare = false
-            let risultato = await Task.detached(priority: .userInitiated) { Catalogo.misurate() }.value
+            let scelto = ambito
+            let risultato = await Task.detached(priority: .userInitiated) { Catalogo.misurate(ambito: scelto) }.value
+            if let scelto, !scelto.valido { erroreDisco = "Disco scollegato o cartella cambiata: selezionala nuovamente." }
+            spazioDisco = Sistema.disco(scelto?.radice ?? "/System/Volumes/Data")
             categorie = risultato
             scelte.formIntersection(risultato.flatMap(\.voci).map(\.id))
         } while daRifare
@@ -98,18 +134,20 @@ final class StatoPulizia: ObservableObject {
         confermaRapida = false
         guard !lavoro else { return }
         rapida = true
-        await pulisci(pulibili)
+        await pulisci(pulibiliRapide)
         chiudiAvanzamento()
         rapida = false
     }
 
     func pulisci(_ voci: [Voce]? = nil) async {
+        guard !lavoro, !analisi else { return }
         coda = voci ?? selezionate
         fasi = Dictionary(uniqueKeysWithValues: coda.map { ($0.id, Fase.attesa) })
         liberati = 0
         finito = false
         lavoro = true
-        let prima = Sistema.disco().libero
+        let percorsoDisco = ambito?.radice ?? "/System/Volumes/Data"
+        let prima = Sistema.disco(percorsoDisco).libero
         for v in coda {
             fasi[v.id] = .inCorso(0)
             let esitoVoce = await Task.detached(priority: .userInitiated) {
@@ -120,10 +158,14 @@ final class StatoPulizia: ObservableObject {
             if let m = esitoVoce.motivo { fasi[v.id] = .saltata(m) }
             else if esitoVoce.falliti > 0 { fasi[v.id] = .parziale(esitoVoce.falliti) }
             else { fasi[v.id] = .fatta }
-            liberati = max(0, Sistema.disco().libero - prima)
+            liberati = max(0, Sistema.disco(percorsoDisco).libero - prima)
         }
         let problemi = fasi.values.filter { if case .fatta = $0 { false } else { true } }.count
         esito = "Liberati \(Sistema.formato(liberati))" + (problemi == 0 ? "." : ", \(problemi) voci non del tutto pulite.")
+        if let ambito, !ambito.valido {
+            liberati = 0
+            esito = "Disco scollegato o cambiato: spazio liberato non verificabile."
+        }
         finito = true
         scelte = []
         await analizza()
@@ -137,6 +179,20 @@ struct PuliziaView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            HStack {
+                Text(s.ambito?.radice ?? "Questo Mac").lineLimit(1).truncationMode(.middle)
+                if let d = s.spazioDisco { Text("\(Sistema.formato(d.libero)) liberi su \(Sistema.formato(d.totale))").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                if s.ambito != nil { Button("Questo Mac") { s.cambiaAmbito(nil) } }
+                Button("Disco esterno…") { s.scegliDisco() }
+            }
+            .disabled(s.analisi || s.lavoro)
+            .padding(14)
+            Text("Dimensioni su disco stimate: lo spazio effettivamente liberato può differire. Le dipendenze eliminate vanno reinstallate.")
+                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
+            if !s.analisi && s.categorie.isEmpty {
+                Text("Nessuna cartella rigenerabile verificata in questa posizione.").foregroundStyle(.secondary).padding()
+            }
             if s.analisi && s.categorie.isEmpty {
                 ProgressView("Misuro le cartelle…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -174,22 +230,23 @@ struct PuliziaView: View {
                     .disabled(s.selezionate.isEmpty || s.lavoro)
             }
             .padding(14)
+            // Un foglio a parte, non un confirmationDialog: con decine di percorsi il dialog di sistema
+            // cresce oltre lo schermo e i pulsanti non si possono più premere.
+            .sheet(isPresented: $s.conferma) { ConfermaPulizia(s: s) }
         }
+        .alert("Disco esterno", isPresented: Binding(get: { s.erroreDisco != nil }, set: { if !$0 { s.erroreDisco = nil } })) {
+            Button("OK") { s.erroreDisco = nil }
+        } message: { Text(s.erroreDisco ?? "") }
         .toolbar {
             Button { s.selezionaTutto() } label: { Label("Seleziona tutto", systemImage: "checkmark.circle") }
                 .keyboardShortcut("a", modifiers: .command)
             Button { s.scelte = [] } label: { Label("Deseleziona", systemImage: "circle") }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
-            Button { Task { await s.analizza() } } label: { Label("Analizza", systemImage: "arrow.clockwise") }.disabled(s.analisi)
+            Button { Task { await s.analizza() } } label: { Label("Analizza", systemImage: "arrow.clockwise") }.disabled(s.analisi || s.lavoro)
         }
         .task { if s.categorie.isEmpty { await s.analizza() } }
         .sheet(isPresented: Binding(get: { s.lavoro && !s.rapida }, set: { if !$0 { s.chiudiAvanzamento() } })) {
             Avanzamento(s: s)
-        }
-        .confirmationDialog("Eliminare \(s.selezionate.count) elementi (\(Sistema.formato(s.totale)))?", isPresented: $s.conferma) {
-            Button("Elimina", role: .destructive) { Task { await s.pulisci() } }
-        } message: {
-            Text(s.selezionate.map(\.dettaglio).joined(separator: "\n") + "\n\nL'eliminazione è definitiva, non passa dal Cestino.")
         }
     }
 
@@ -200,6 +257,7 @@ struct PuliziaView: View {
                 VStack(alignment: .leading) {
                     Text(v.titolo)
                     Text(v.dettaglio).font(.caption).foregroundStyle(.secondary)
+                    if v.dipendenze { Text("Richiede reinstallazione delle dipendenze").font(.caption).foregroundStyle(.orange) }
                 }
                 Spacer()
                 if let b = v.bloccata { Text(b).font(.caption).foregroundStyle(.orange) }
@@ -207,6 +265,50 @@ struct PuliziaView: View {
             }
         }
         .disabled(v.bloccata != nil)
+    }
+}
+
+/// Conferma prima di eliminare: i percorsi scorrono in un riquadro, i pulsanti restano sempre visibili.
+struct ConfermaPulizia: View {
+    @ObservedObject var s: StatoPulizia
+
+    var body: some View {
+        let voci = s.selezionate
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Eliminare \(voci.count) elementi (\(Sistema.formato(s.totale)))?").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(voci) { v in
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(v.dettaglio.replacingOccurrences(of: Sistema.home + "/", with: "~/"))
+                                .font(.caption).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                            Spacer()
+                            Text(Sistema.formato(v.byte)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+            }
+            .frame(minHeight: 80, maxHeight: 260)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+            if voci.contains(where: \.dipendenze) {
+                Text("Le dipendenze eliminate vanno reinstallate prima di usare di nuovo il progetto.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Text("L'eliminazione è definitiva, non passa dal Cestino.").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Annulla") { s.conferma = false }.keyboardShortcut(.cancelAction)
+                Button("Elimina", role: .destructive) {
+                    s.conferma = false
+                    // Il foglio dell'avanzamento si apre solo dopo che questo si è chiuso.
+                    Task { try? await Task.sleep(for: .milliseconds(350)); await s.pulisci() }
+                }
+                .buttonStyle(.borderedProminent).tint(.red)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
     }
 }
 

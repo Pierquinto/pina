@@ -3,34 +3,42 @@ import AppKit
 
 // MARK: - Memoria
 
-/// macOS gestisce la RAM da solo: "svuotarla" serve poco. Quello che aiuta davvero
-/// è chiudere le app pesanti; purge libera la memoria inattiva, con effetto temporaneo.
+/// macOS gestisce la RAM da solo. Due cose aiutano davvero: chiedere alle app aperte di svuotare
+/// le loro cache (lo fa l'aiutante di sistema) e chiudere le app pesanti, a partire da quelle
+/// rimaste aperte senza finestre. purge non serve: svuota solo la cache dei file, che il sistema
+/// cede comunque appena serve.
 struct MemoriaView: View {
     @ObservedObject var m: Monitor
+    @ObservedObject var a: Aiutante
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 16) {
+            HStack(alignment: .top, spacing: 16) {
                 Scheda(titolo: "Pressione RAM", valore: m.testoPressione, colore: m.colorePressione)
                 Scheda(titolo: "RAM in uso", valore: "\(Sistema.formatoRAM(m.lettura.ram)) di \(Sistema.formatoRAM(Sistema.ramTotale))", colore: .secondary)
                 Scheda(titolo: "Swap", valore: Sistema.formatoRAM(m.lettura.swap), colore: .secondary)
-                VStack(alignment: .leading, spacing: 6) {
-                    Button { Task { await m.liberaInattiva() } } label: {
-                        Label(m.lavoro ? "Libero…" : "Libera memoria inattiva", systemImage: "wind")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(m.lavoro)
-                    Text("Chiede la password. Effetto temporaneo.").font(.caption).foregroundStyle(.secondary)
-                }
+                ControlliAiutante(a: a).frame(width: 260, alignment: .leading)
             }
             .padding(20)
             Divider()
-            Text("Chiudere le app pesanti è il modo più efficace per alleggerire la RAM.")
-                .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 12)
+            HStack {
+                Text("Chiudere le app pesanti è il modo più efficace per alleggerire la RAM.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                let senza = m.senzaFinestre
+                if !senza.isEmpty {
+                    Button("Chiudi le \(senza.count) senza finestre (\(Sistema.formatoRAM(senza.reduce(0) { $0 + $1.byte })))") {
+                        m.confermaFinestra = true
+                    }
+                    .disabled(m.lavoro)
+                }
+            }
+            .padding(.horizontal, 20).padding(.top, 12)
             List(m.attive) { a in
                 HStack(spacing: 10) {
                     if let i = a.icona { Image(nsImage: i).resizable().frame(width: 24, height: 24) }
                     Text(a.nome)
+                    if a.senzaFinestre { Text("senza finestre").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     Text(a.byte > 0 ? Sistema.formatoRAM(a.byte) : "—").monospacedDigit().foregroundStyle(.secondary)
                     Button("Chiudi") { m.chiudi(a) }
@@ -38,8 +46,20 @@ struct MemoriaView: View {
             }
             if let t = m.messaggio { Text(t).font(.callout).foregroundStyle(.secondary).padding(14) }
         }
-        .toolbar { Button { m.aggiorna() } label: { Label("Aggiorna", systemImage: "arrow.clockwise") } }
-        .task { m.aggiorna() }
+        .toolbar {
+            if a.stato == .attivo {
+                Button("Rimuovi aiutante") { Task { await a.rimuovi() } }
+                    .help("Toglie l'aiutante di sistema. Per rimetterlo serve di nuovo la password.")
+            }
+            Button { m.aggiorna() } label: { Label("Aggiorna", systemImage: "arrow.clockwise") }
+        }
+        .task { m.aggiorna(); a.aggiorna() }
+        .confirmationDialog("Chiudere \(m.senzaFinestre.count) app aperte senza finestre?", isPresented: $m.confermaFinestra) {
+            Button("Chiudi") { Task { await m.liberaRAM(m.senzaFinestre) } }
+        } message: {
+            Text(m.senzaFinestre.map { "\($0.nome) · \(Sistema.formatoRAM($0.byte))" }.joined(separator: "\n")
+                 + "\n\nSi chiudono normalmente: se hanno documenti non salvati te lo chiedono.")
+        }
     }
 }
 
