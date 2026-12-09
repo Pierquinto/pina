@@ -6,10 +6,12 @@ enum Sistema {
     static let home = FileManager.default.homeDirectoryForCurrentUser.path
 
     @discardableResult
-    static func esegui(_ comando: String, _ argomenti: [String]) -> (codice: Int32, uscita: String) {
+    static func esegui(_ comando: String, _ argomenti: [String], ambiente: [String: String] = [:]) -> (codice: Int32, uscita: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: comando)
         p.arguments = argomenti
+        if !ambiente.isEmpty { p.environment = ProcessInfo.processInfo.environment.merging(ambiente) { $1 } }
+        p.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe

@@ -13,6 +13,25 @@ final class AiutanteTests: XCTestCase {
         XCTAssertTrue(r.contains("Chrome") && r.contains("Slack") && !r.contains("Claude") && !r.contains("Chiusa"), r)
     }
 
+    func testVincoloDiAvvioRichiesto() throws {
+        let app = FileManager.default.temporaryDirectory.appendingPathComponent("PinaTest-\(UUID().uuidString).app")
+        defer { try? FileManager.default.removeItem(at: app) }
+        let cartella = app.appendingPathComponent("Contents/Library/LaunchDaemons")
+        try FileManager.default.createDirectory(at: cartella, withIntermediateDirectories: true)
+        let etichetta = "app.test.aiutante"
+        func scrivi(_ plist: [String: Any]) throws {
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: cartella.appendingPathComponent("\(etichetta).plist"))
+        }
+        XCTAssertFalse(Aiutante.conVincoloDiAvvio(etichetta, app: app))
+        try scrivi(["Label": etichetta])
+        XCTAssertFalse(Aiutante.conVincoloDiAvvio(etichetta, app: app))
+        try scrivi(["Label": etichetta, "SpawnConstraint": ["team-identifier": "TEAM123", "signing-identifier": "altro"]])
+        XCTAssertFalse(Aiutante.conVincoloDiAvvio(etichetta, app: app))
+        try scrivi(["Label": etichetta, "SpawnConstraint": ["team-identifier": "TEAM123", "signing-identifier": etichetta]])
+        XCTAssertTrue(Aiutante.conVincoloDiAvvio(etichetta, app: app))
+    }
+
     func testResocontoSottoSogliaNonVantaRisultati() {
         let r = Aiutante.resoconto(prima: [peso("Chrome", 1000)], dopo: [peso("Chrome", 980)])
         XCTAssertEqual(r, "Le app aperte non avevano molta memoria da restituire.")

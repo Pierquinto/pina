@@ -28,6 +28,8 @@ final class Aiutante: ObservableObject {
     func aggiorna() {
         // Le build firmate solo in locale non possono avere un aiutante: lui rifiuterebbe di partire.
         guard Self.firmataDaSviluppatore else { stato = .nonDisponibile("serve una build firmata con Developer ID"); return }
+        // Senza vincolo di avvio, chi può scrivere nell'app potrebbe sostituire l'aiutante e farlo girare come root.
+        guard Self.conVincoloDiAvvio(etichetta) else { stato = .nonDisponibile("aiutante senza vincolo di avvio, ricompila con build.sh"); return }
         switch servizio.status {
         case .enabled: stato = .attivo
         case .requiresApproval: stato = .daApprovare
@@ -111,6 +113,15 @@ final class Aiutante: ObservableObject {
               let info = info as? [String: Any] else { return false }
         return info[kSecCodeInfoTeamIdentifier as String] != nil
     }()
+
+    /// Vero se il plist dell'aiutante dentro l'app chiede a launchd di avviare solo l'eseguibile del nostro team.
+    nonisolated static func conVincoloDiAvvio(_ etichetta: String, app: URL = Bundle.main.bundleURL) -> Bool {
+        let url = app.appendingPathComponent("Contents/Library/LaunchDaemons/\(etichetta).plist")
+        guard let dati = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization.propertyList(from: dati, format: nil) as? [String: Any],
+              let vincolo = plist["SpawnConstraint"] as? [String: Any] else { return false }
+        return (vincolo["team-identifier"] as? String)?.isEmpty == false && vincolo["signing-identifier"] as? String == etichetta
+    }
 }
 
 /// Il pulsante principale per la RAM, con la spiegazione prima dell'installazione.

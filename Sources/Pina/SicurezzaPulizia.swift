@@ -66,11 +66,23 @@ enum SicurezzaPulizia {
             }
         }
         // Con Git assente/non leggibile non possiamo escludere file sorgente versionati.
-        let repo = Sistema.esegui("/usr/bin/git", ["-C", padre, "rev-parse", "--is-inside-work-tree"])
+        let repo = git(["-C", padre, "rev-parse", "--is-inside-work-tree"])
         guard repo.codice == 0, repo.uscita.trimmingCharacters(in: .whitespacesAndNewlines) == "true" else { return "repository Git non verificabile" }
-        let tracciati = Sistema.esegui("/usr/bin/git", ["--literal-pathspecs", "-C", padre, "ls-files", "--cached", "-z", "--", nome])
+        let tracciati = git(["--literal-pathspecs", "-C", padre, "ls-files", "--cached", "-z", "--", nome])
         guard tracciati.codice == 0, tracciati.uscita.isEmpty else { return "contiene file versionati o Git non verificabile" }
         return nil
+    }
+
+    /// Il .git/config di un progetto (magari su un disco esterno) è scritto da altri e può far eseguire
+    /// comandi a git, per esempio con core.fsmonitor. Le opzioni da riga di comando vincono sul config
+    /// del repository; config di sistema e globale non si leggono; git non scrive lock nell'indice.
+    static func git(_ argomenti: [String]) -> (codice: Int32, uscita: String) {
+        let sicure = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
+                      "-c", "protocol.allow=never", "-c", "core.sshCommand=false", "-c", "credential.helper="]
+        return Sistema.esegui("/usr/bin/git", sicure + argomenti, ambiente: [
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/usr/bin/false",
+        ])
     }
 
     /// File aperti sotto la cartella. `-w` toglie gli avvisi su altri volumi (per esempio un backup

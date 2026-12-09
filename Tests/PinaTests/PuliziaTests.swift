@@ -70,6 +70,18 @@ final class PuliziaTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/source.txt"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/package.json"))
     }
+    func testRepositoryConfigCannotRunCommands() throws {
+        try file("package.json")
+        try file(".next/cache/a")
+        let segno = root + "-eseguito"
+        let script = root + "-fsmonitor.sh"
+        try Data("#!/bin/sh\ntouch '\(segno)'\n".utf8).write(to: URL(fileURLWithPath: script))
+        defer { try? FileManager.default.removeItem(atPath: script); try? FileManager.default.removeItem(atPath: segno) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        XCTAssertEqual(Sistema.esegui("/usr/bin/git", ["-C", root, "config", "core.fsmonitor", script]).codice, 0)
+        XCTAssertNil(SicurezzaPulizia.motivoProgetto(root + "/.next"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: segno))
+    }
     func testCommandTimeoutAndSeparateErrors() {
         let inizio = Date()
         let lento = Sistema.esegui("/bin/sleep", ["30"], secondi: 0.5)
